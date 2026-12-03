@@ -24,7 +24,7 @@ There is no build, bundle, lint, or test tooling in this repo — it's plain HTM
 
 ### Data flow
 
-- `cargarTodo()` fetches all tables from Supabase in parallel on login/startup and populates global arrays (`tareas`, `tareasTodas`, `historial`, `repuestos`, `herramientas`, `tareaRepuestos`, `buque`, `equipos`, `lecturas`, `deficiencias`, `certificados`, `certHistorial`, `tripulantes`).
+- `cargarTodo()` fetches all tables from Supabase in parallel on login/startup and populates global arrays (`tareas`, `tareasTodas`, `historial`, `repuestos`, `gruposRepuestos`, `herramientas`, `tareaRepuestos`, `buque`, `equipos`, `lecturas`, `deficiencias`, `certificados`, `certHistorial`, `tripulantes`).
   - **Paging:** PostgREST returns at most 1000 rows per request, so every list goes through `traerTodo(() => consulta)`, which pages with `.range()` until it has everything. The callback must build a fresh query each time with a stable order (add `.order('id')` as a tie-breaker). New list loads must use it too.
   - **Active rows:** tasks with history, equipment, certificates and crew are soft-deleted, never hard-deleted.
     - `mant_tareas` is loaded in full into `tareasTodas`. `tareas` holds only the active ones (`activa = true`) that aren't paused (see "Retired equipment"), and is what everything else uses (status, Dashboard, alerts, filters, hours).
@@ -346,6 +346,19 @@ Section `============ RELLENOS ============`, sub-tab `rellenos` of ⛽ Consumos
   - **Layout:** `tablaConTarjetas()` draws each of these as a table on PC and as cards at 700 px or less, with the row tinted and a warning line.
   - **Excel:** `exportarRellenosExcel()` adds the sheets "Reserva TK x", "Sistema TK x", "Tambor-bidón por mes" and "Cargas a tanque" after the filtered "Rellenos" sheet. The rellenos filters don't affect these sheets.
 
+### Equivalent spare parts (Stock)
+
+Section `============ STOCK / REPUESTOS ============`. Parts of different brands that do the same job (e.g. the Deutz, Fleetguard and Man fuel filters of the Moto/Gen) share one group (`mant_grupos_repuestos`, `mant_repuestos.grupo_id`), so their stock is judged together.
+
+- **Items:** `itemsStock()` turns `repuestos` + `gruposRepuestos` into the Stock list: one item per group with members (`cantidad` = sum of the members, `minimo` = the group's, category/subcategory = the most common among members) and one per ungrouped part. A group with no members isn't shown.
+- **Status:** `estadoStock(item)` gives CERO / BAJO / OK, or `SIN_MIN` for a group whose `minimo` is null, which never alerts (`alertaStock()`). Members' own `minimo` is ignored while they're in a group. The badge, banner, per-category count and status filter count each group once.
+- **Screen:** a group is one card (`renderGrupoStockCard()`); tapping it toggles its members (`gruposStockAbiertos`), shown with their own quantity and the usual 📥📤 / ✎ buttons and no status color. The search matches the group name or any member, and shows the whole group.
+- **Movements** are still per part (each brand); nothing about them changed.
+- **Modal:** "Grupo de equivalentes" (`#r-grupo`: none / existing / "➕ Crear nuevo…", `repGrupoCambiado()`). With a group, the part's "Mínimo" is disabled. A new group is created with null minimum in `guardarRepuesto()` and deleted again if the part can't be saved.
+- **"Editar mínimos":** one row per item; `minimosEditados` is keyed `r:<id>` / `g:<id>`, and a group's minimum may be left empty (null).
+- **Excel:** still one row per part, with "Grupo" and "Total grupo"; members carry the group's minimum and status ("Sin mínimo" when null).
+- **Permissions:** like `mant_repuestos` but modifying a group is jefe/admin only (the operador has nothing to change there). `mant_barco_crear` doesn't copy groups.
+
 ### Photos
 
 Section `============ FOTOS ============`. It's reusable: it holds the ship photo and the deficiency photos.
@@ -409,6 +422,7 @@ Supabase email/password auth (`sb.auth`). `chequearSesion()` runs on load; `onAu
 - `mant_deficiencias_fotos` — `deficiencia_id` → `mant_deficiencias(barco_id, id)` on delete cascade (new `unique (barco_id, id)` on deficiencias), `ruta` (unique), `creado_en/por`. Max 10 per deficiency (trigger).
 - `mant_fotos_por_borrar` — `ruta` of photo files whose row was deleted, waiting for the app to delete them from Storage (see "Photos").
 - `mant_deficiencias_reaperturas` — `deficiencia_id` → `mant_deficiencias(barco_id, id)` on delete cascade, `reabierta_en/por` (trigger), `fecha_cierre_anterior`, `accion_anterior`, `cerrada_por_anterior`. The app writes it only through `mant_deficiencias_reabrir()` (RLS lets jefe/admin insert; no update or delete).
+- `mant_grupos_repuestos` — `nombre` (unique per ship, case- and space-insensitive), `minimo` (nullable = no alert), `creado_en`; `mant_repuestos.grupo_id` → `mant_grupos_repuestos(barco_id, id)` on delete set null (see "Equivalent spare parts").
 - `mant_cargas_aceite` — `fecha`, `tanque_id` → `mant_tanques(barco_id, id)` (oil tanks only), `litros` (> 0), `origen` (`'Proveedor'|'Tambor/bidón'`), `observaciones`, `creado_en/por`, `actualizado_en/por`.
 
 Every `mant_*` table has RLS enabled, with policies by company, ship and role (see below). New `mant_*` tables need `barco_id` and the same kind of policies. Apply schema changes as migrations (`apply_migration`), then run the security advisors. Known pre-existing advisor warning: Auth's leaked password protection is disabled.

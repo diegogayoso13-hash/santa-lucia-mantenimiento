@@ -218,6 +218,19 @@ CREATE TABLE public.mant_historial (
 );
 
 -- =============== REPUESTOS ===============
+-- Grupos de repuestos equivalentes (distinta marca, misma función): en Stock se ven como un ítem con la
+-- suma de sus miembros y este mínimo (NULL = sin mínimo, no da alerta). mant_barco_crear no los copia.
+CREATE TABLE public.mant_grupos_repuestos (
+  id BIGSERIAL PRIMARY KEY,
+  barco_id INTEGER NOT NULL REFERENCES public.mant_buque(id),
+  nombre TEXT NOT NULL CHECK (btrim(nombre) <> ''),
+  minimo NUMERIC CHECK (minimo >= 0),
+  creado_en TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT mant_grupos_repuestos_barco_id_id_key UNIQUE (barco_id, id)
+);
+CREATE UNIQUE INDEX mant_grupos_repuestos_nombre_unico
+  ON public.mant_grupos_repuestos (barco_id, lower(btrim(nombre)));
+
 CREATE TABLE public.mant_repuestos (
   id BIGSERIAL PRIMARY KEY,
   barco_id INTEGER NOT NULL REFERENCES public.mant_buque(id),
@@ -233,8 +246,12 @@ CREATE TABLE public.mant_repuestos (
   notas TEXT,
   creado_en TIMESTAMPTZ DEFAULT now(),
   actualizado_en TIMESTAMPTZ DEFAULT now(),
-  CONSTRAINT mant_repuestos_barco_id_id_key UNIQUE (barco_id, id)
+  grupo_id BIGINT,  -- grupo de equivalentes; su mínimo reemplaza al de este repuesto
+  CONSTRAINT mant_repuestos_barco_id_id_key UNIQUE (barco_id, id),
+  CONSTRAINT mant_repuestos_grupo_id_fkey FOREIGN KEY (barco_id, grupo_id)
+    REFERENCES public.mant_grupos_repuestos(barco_id, id) ON DELETE SET NULL (grupo_id)
 );
+CREATE INDEX idx_mant_repuestos_barco_grupo ON public.mant_repuestos (barco_id, grupo_id);
 
 -- =============== MOVIMIENTOS DE STOCK ===============
 CREATE TABLE public.mant_movimientos (
@@ -880,6 +897,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA mant_priv TO authenticated, service_rol
 --   tabla                          ver agregar modificar borrar  departamento
 --   mant_herramientas               1     3        3       3     todo el barco
 --   mant_repuestos                  1     3        2       3     Máquinas (el operador solo la cantidad: trigger)
+--   mant_grupos_repuestos           1     3        3       3     Máquinas
 --   mant_movimientos                1     2        3       3     Máquinas
 --   mant_equipos                    1     3        3       3     su columna departamento
 --   mant_tripulantes                1     3        3       3     su columna departamento
@@ -945,6 +963,23 @@ CREATE POLICY mant_movimientos_modificar ON public.mant_movimientos FOR UPDATE T
   WITH CHECK (barco_id = ANY ((SELECT mant_priv.barcos_depto(3, 'Máquinas'))::INTEGER[]));
 CREATE POLICY mant_movimientos_borrar ON public.mant_movimientos FOR DELETE TO authenticated
   USING (barco_id = ANY ((SELECT mant_priv.barcos_depto(3, 'Máquinas'))::INTEGER[]));
+
+-- Grupos de repuestos equivalentes (2026-12-03): como mant_repuestos, pero modificar es solo jefe/admin
+-- (el operador modifica repuestos solo por la cantidad; un grupo no tiene cantidad)
+ALTER TABLE public.mant_grupos_repuestos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY mant_grupos_repuestos_ver ON public.mant_grupos_repuestos FOR SELECT TO authenticated
+  USING (barco_id = ANY ((SELECT mant_priv.barcos(1))::INTEGER[]));
+CREATE POLICY mant_grupos_repuestos_agregar ON public.mant_grupos_repuestos FOR INSERT TO authenticated
+  WITH CHECK (barco_id = ANY ((SELECT mant_priv.barcos_depto(3, 'Máquinas'))::INTEGER[]));
+CREATE POLICY mant_grupos_repuestos_modificar ON public.mant_grupos_repuestos FOR UPDATE TO authenticated
+  USING (barco_id = ANY ((SELECT mant_priv.barcos_depto(3, 'Máquinas'))::INTEGER[]))
+  WITH CHECK (barco_id = ANY ((SELECT mant_priv.barcos_depto(3, 'Máquinas'))::INTEGER[]));
+CREATE POLICY mant_grupos_repuestos_borrar ON public.mant_grupos_repuestos FOR DELETE TO authenticated
+  USING (barco_id = ANY ((SELECT mant_priv.barcos_depto(3, 'Máquinas'))::INTEGER[]));
+REVOKE ALL ON public.mant_grupos_repuestos FROM anon, service_role, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.mant_grupos_repuestos TO authenticated;
+REVOKE ALL ON SEQUENCE public.mant_grupos_repuestos_id_seq FROM anon, service_role, authenticated;
+GRANT USAGE, SELECT ON SEQUENCE public.mant_grupos_repuestos_id_seq TO authenticated;
 
 -- Equipos, certificados y tripulantes: por su columna departamento (cambiar de departamento pide los dos:
 -- en la práctica, acceso de todo el barco)

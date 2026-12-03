@@ -609,6 +609,13 @@
   .stock-card:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
   .stock-card.bajo { border-left-color: var(--ambar); background: #fffaf2; }
   .stock-card.cero { border-left-color: var(--rojo); background: #fff8f7; }
+  .stock-card.sin-min { border-left-color: var(--gris-2); }
+  /* Grupos de repuestos equivalentes */
+  .stock-card.grupo { cursor: pointer; grid-template-columns: 1fr auto; }
+  .stock-grupo.abierto > .stock-card.grupo { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+  .stock-miembros { display: flex; flex-direction: column; gap: 6px; padding: 8px 0 4px 18px; border-left: 2px dashed var(--gris-2); margin-left: 10px; }
+  .stock-card.miembro { border-left-color: var(--gris-2); padding: 10px 14px; }
+  .stock-card.miembro .stock-cant .num { font-size: 18px; }
   .stock-info .nombre { font-weight: 600; font-size: 14.5px; color: var(--azul-profundo); }
   .stock-info .cod { font-size: 12px; color: var(--texto-suave); margin-top: 2px; font-family: monospace; }
   .stock-info .cat { display: inline-block; background: var(--gris-1); color: var(--texto-suave); font-size: 11px; padding: 2px 8px; border-radius: 4px; margin-top: 4px; letter-spacing: 0.02em; }
@@ -859,6 +866,7 @@
     .stock-card { grid-template-columns: 1fr auto; gap: 10px; padding: 12px 14px; }
     .stock-card .stock-cant { grid-column: 2; }
     .stock-card button { grid-column: 1 / -1; justify-self: stretch; margin-top: 4px; }
+    .stock-miembros { padding-left: 10px; margin-left: 4px; }
     .stock-info .nombre { font-size: 13.5px; word-break: break-word; }
     .stock-cant .num { font-size: 18px; }
 
@@ -1658,6 +1666,12 @@
           <option value="kg">kg</option>
         </select>
       </div>
+    </div>
+    <div class="field">
+      <label>Grupo de equivalentes <span style="font-weight:400;color:var(--texto-suave);text-transform:none;letter-spacing:0">(repuestos de otra marca que cumplen la misma función)</span></label>
+      <select id="r-grupo" onchange="repGrupoCambiado()"></select>
+      <input type="text" id="r-grupo-nuevo" placeholder="Nombre del grupo nuevo, ej: Aceite Motor Principal" style="display:none;margin-top:8px">
+      <div id="r-grupo-nota" style="display:none;font-size:12px;color:var(--texto-suave);margin-top:6px">El mínimo lo define el grupo (se edita en "✏️ Editar mínimos"); el de este repuesto no se usa mientras esté en un grupo.</div>
     </div>
     <div class="field">
       <label>Proveedor / Ubicación (opcional)</label>
@@ -2710,6 +2724,8 @@ let tareasTodas = [];      // incluye las dadas de baja (para mostrar su histori
 let historial = [];
 let lecturas = [];
 let repuestos = [];
+let gruposRepuestos = [];  // grupos de repuestos equivalentes (mant_grupos_repuestos): suman stock con un mínimo común
+let gruposStockAbiertos = new Set(); // grupos desplegados en la pestaña Stock
 let herramientas = [];
 let tareaRepuestos = [];
 let buque = null;          // ficha del barco elegido (fila de mant_buque)
@@ -3101,7 +3117,8 @@ async function cargarTodo() {
       {data: rl, error: e21},
       {data: ca, error: e22},
       {data: fd, error: e23},
-      {data: ra, error: e24}
+      {data: ra, error: e24},
+      {data: gr, error: e25}
     ] = await Promise.all([
       // Todo filtrado por el barco elegido. Todas las tareas (también las dadas de baja); abajo se separan las activas
       traerTodo(() => sb.from('mant_tareas').select('*').eq('barco_id', B).order('id')),
@@ -3135,7 +3152,8 @@ async function cargarTodo() {
       traerTodo(() => sb.from('mant_cargas_aceite').select('*').eq('barco_id', B)
         .order('fecha', { ascending: false }).order('id', { ascending: false })),
       traerTodo(() => sb.from('mant_deficiencias_fotos').select('*').eq('barco_id', B).order('creado_en').order('id')),
-      traerTodo(() => sb.from('mant_deficiencias_reaperturas').select('*').eq('barco_id', B).order('reabierta_en').order('id'))
+      traerTodo(() => sb.from('mant_deficiencias_reaperturas').select('*').eq('barco_id', B).order('reabierta_en').order('id')),
+      traerTodo(() => sb.from('mant_grupos_repuestos').select('*').eq('barco_id', B).order('nombre').order('id'))
     ]);
     // Si mientras tanto se eligió otro barco, esta respuesta ya no sirve
     if (!barcoActual || barcoActual.id !== B) return;
@@ -3163,6 +3181,7 @@ async function cargarTodo() {
     if (e22) throw e22;
     if (e23) throw e23;
     if (e24) throw e24;
+    if (e25) throw e25;
     equiposTodos = eq || [];
     equipos = equiposTodos.filter(e => e.activo);
     tareasTodas = tt || [];
@@ -3170,6 +3189,7 @@ async function cargarTodo() {
     tareas = tareasTodas.filter(t => t.activa && !tareaEnPausa(t));
     historial = hh || [];
     repuestos = rr || [];
+    gruposRepuestos = gr || [];
     tareaRepuestos = tr || [];
     herramientas = he || [];
     buque = (bq && bq[0]) || null;
@@ -4803,10 +4823,56 @@ async function borrarRegistroHist() {
   document.getElementById(id).addEventListener('input', actualizarRecalculoHist));
 
 // ============ STOCK / REPUESTOS ============
-function estadoRepuesto(r) {
-  if (Number(r.cantidad) <= 0) return 'CERO';
-  if (Number(r.cantidad) <= Number(r.minimo)) return 'BAJO';
+// Grupos de equivalentes: los repuestos con grupo_id se manejan como UN ítem (cantidad = suma de los
+// miembros, mínimo = el del grupo); el mínimo propio de cada miembro no se usa. Los movimientos siguen
+// siendo por repuesto. Un ítem es { tipo: 'grupo'|'rep', clave, nombre, categoria, subcategoria,
+// cantidad, minimo (null = sin mínimo), unidad, rep (si es suelto), grupo y miembros (si es grupo) }.
+
+// Estado de un ítem de stock: CERO / BAJO / OK, o SIN_MIN (grupo sin mínimo: nunca da alerta)
+function estadoStock(it) {
+  if (it.minimo === null || it.minimo === undefined) return 'SIN_MIN';
+  if (Number(it.cantidad) <= 0) return 'CERO';
+  if (Number(it.cantidad) <= Number(it.minimo)) return 'BAJO';
   return 'OK';
+}
+function alertaStock(e) { return e === 'CERO' || e === 'BAJO'; }
+
+// El valor que más se repite entre los miembros (categoría/subcategoría del grupo)
+function masComun(valores) {
+  const n = {};
+  valores.forEach(v => { n[v] = (n[v] || 0) + 1; });
+  return Object.keys(n).sort((a, b) => n[b] - n[a])[0] ?? '';
+}
+
+function itemDeRepuesto(r) {
+  return { tipo: 'rep', clave: 'r:' + r.id, nombre: r.nombre, categoria: r.categoria, subcategoria: r.subcategoria,
+    cantidad: Number(r.cantidad), minimo: Number(r.minimo), unidad: r.unidad, rep: r };
+}
+
+// Todos los ítems de stock: un ítem por grupo con miembros, y uno por repuesto sin grupo
+function itemsStock() {
+  const porGrupo = {};
+  const items = [];
+  repuestos.forEach(r => {
+    if (r.grupo_id && gruposRepuestos.some(g => g.id === r.grupo_id)) (porGrupo[r.grupo_id] ||= []).push(r);
+    else items.push(itemDeRepuesto(r));
+  });
+  gruposRepuestos.forEach(g => {
+    const miembros = porGrupo[g.id];
+    if (!miembros) return; // grupo vacío: no se muestra
+    miembros.sort((a, b) => a.nombre.localeCompare(b.nombre));
+    items.push({ tipo: 'grupo', clave: 'g:' + g.id, nombre: g.nombre,
+      categoria: masComun(miembros.map(m => m.categoria || '')) || null,
+      subcategoria: masComun(miembros.map(m => m.subcategoria || '')) || null,
+      cantidad: miembros.reduce((s, m) => s + Number(m.cantidad), 0),
+      minimo: g.minimo === null ? null : Number(g.minimo),
+      unidad: miembros[0].unidad, grupo: g, miembros });
+  });
+  return items;
+}
+
+function nombreGrupoRepuesto(r) {
+  return gruposRepuestos.find(g => g.id === r.grupo_id)?.nombre || '';
 }
 
 function renderStock() {
@@ -4817,13 +4883,14 @@ function renderStock() {
   llenarSelectConservando(selCat, '<option value="">Todas las categorías</option>' + cats.map(c => `<option value="${escape(c)}">${escape(c)}</option>`).join(''));
   dl.innerHTML = cats.map(c => `<option value="${escape(c)}">`).join('');
 
-  // Badge bajo stock en tab
-  const bajos = repuestos.filter(r => estadoRepuesto(r) !== 'OK').length;
+  // Badge bajo stock en tab (un grupo cuenta como uno)
+  const todos = itemsStock();
+  const bajos = todos.filter(it => alertaStock(estadoStock(it))).length;
   const badge = document.getElementById('badge-stock');
   if (bajos > 0) {
     badge.textContent = bajos;
     badge.style.display = 'inline-block';
-    badge.style.background = repuestos.some(r => estadoRepuesto(r) === 'CERO') ? 'var(--rojo)' : 'var(--ambar)';
+    badge.style.background = todos.some(it => estadoStock(it) === 'CERO') ? 'var(--rojo)' : 'var(--ambar)';
   } else { badge.style.display = 'none'; }
 
   // Banner
@@ -4887,20 +4954,21 @@ function renderStock() {
     'Sin categoría': '📦'
   };
 
-  // Orden global: vencidos → bajos → OK; dentro de cada uno por nombre
-  const ordEst = { CERO: 0, BAJO: 1, OK: 2 };
+  // Orden global: en cero → bajos → OK / sin mínimo; dentro de cada uno por nombre
+  const ordEst = { CERO: 0, BAJO: 1, OK: 2, SIN_MIN: 2 };
   const orderItems = (a, b) => {
-    const ea = estadoRepuesto(a), eb = estadoRepuesto(b);
+    const ea = estadoStock(a), eb = estadoStock(b);
     if (ordEst[ea] !== ordEst[eb]) return ordEst[ea] - ordEst[eb];
     return a.nombre.localeCompare(b.nombre);
   };
 
-  let html = `<p style="font-size:13px;color:var(--texto-suave);margin-bottom:12px">${filtrados.length} repuesto${filtrados.length>1?'s':''} en ${Object.keys(grupos).length} categoría${Object.keys(grupos).length>1?'s':''}</p>`;
+  const nGrupos = filtrados.filter(it => it.tipo === 'grupo').length;
+  let html = `<p style="font-size:13px;color:var(--texto-suave);margin-bottom:12px">${filtrados.length} ítem${filtrados.length>1?'s':''}${nGrupos ? ` (${nGrupos} grupo${nGrupos>1?'s':''} de equivalentes)` : ''} en ${Object.keys(grupos).length} categoría${Object.keys(grupos).length>1?'s':''}</p>`;
 
   for (const c of Object.keys(grupos).sort()) {
     const items = grupos[c];
     const icon = iconosCat[c] || '📦';
-    const bajosEnGrupo = items.filter(r => estadoRepuesto(r) !== 'OK').length;
+    const bajosEnGrupo = items.filter(it => alertaStock(estadoStock(it))).length;
     const subBadge = bajosEnGrupo > 0 ? `<span style="background:var(--ambar);color:white;font-size:11px;padding:2px 7px;border-radius:10px;margin-left:8px">${bajosEnGrupo} bajos</span>` : '';
 
     html += `<h3 style="font-family:'Fraunces',serif;font-size:17px;color:var(--azul-profundo);margin:22px 0 10px;padding-bottom:6px;border-bottom:2px solid var(--gris-2);display:flex;align-items:center;gap:8px">
@@ -4926,11 +4994,11 @@ function renderStock() {
           html += `<h4 style="font-size:14px;color:var(--texto-suave);margin:14px 0 8px 0;padding-left:10px;border-left:3px solid var(--acento);font-weight:600">${escape(sub)} <span style="font-weight:400;font-size:12px">(${subs[sub].length})</span></h4>`;
         }
         subs[sub].sort(orderItems);
-        html += '<div class="stock-list">' + subs[sub].map(renderRepuestoCard).join('') + '</div>';
+        html += '<div class="stock-list">' + subs[sub].map(renderItemStock).join('') + '</div>';
       }
     } else {
       items.sort(orderItems);
-      html += '<div class="stock-list">' + items.map(renderRepuestoCard).join('') + '</div>';
+      html += '<div class="stock-list">' + items.map(renderItemStock).join('') + '</div>';
     }
   }
 
@@ -4942,14 +5010,18 @@ function renderTablaMinimos(filtrados) {
   if (!filtrados.length) {
     return '<div class="empty"><div class="big">🔍</div>No hay repuestos con esos filtros</div>';
   }
-  const filas = filtrados.map(r => {
-    const val = minimosEditados[r.id] ?? r.minimo;
+  const filas = [...filtrados].sort((a, b) => (a.categoria || '').localeCompare(b.categoria || '') || a.nombre.localeCompare(b.nombre)).map(it => {
+    const val = it.clave in minimosEditados ? minimosEditados[it.clave] : it.minimo;
+    const r = it.rep;
+    const nombre = it.tipo === 'grupo'
+      ? `🔗 <strong>${escape(it.nombre)}</strong> <span style="color:var(--texto-suave);font-size:11.5px">(grupo de ${it.miembros.length} equivalentes)</span>`
+      : `${escape(r.nombre)}${r.codigo ? ` <span style="color:var(--texto-suave);font-size:11.5px">(${escape(r.codigo)})</span>` : ''}`;
     return `
       <tr>
-        <td>${escape(r.nombre)}${r.codigo ? ` <span style="color:var(--texto-suave);font-size:11.5px">(${escape(r.codigo)})</span>` : ''}</td>
-        <td>${escape(r.categoria || '—')}</td>
-        <td>${r.cantidad} ${escape(r.unidad || '')}</td>
-        <td><input type="number" min="0" step="0.01" value="${val}" data-id="${r.id}" onchange="marcarMinimoEditado(this)" class="minimo-input"></td>
+        <td>${nombre}</td>
+        <td>${escape(it.categoria || '—')}</td>
+        <td>${it.cantidad} ${escape(it.unidad || '')}</td>
+        <td><input type="number" min="0" step="0.01" value="${val ?? ''}" data-clave="${it.clave}" onchange="marcarMinimoEditado(this)" class="minimo-input"${it.tipo === 'grupo' ? ' placeholder="sin mínimo" title="Vacío = sin mínimo (no da alerta)"' : ''}></td>
       </tr>`;
   }).join('');
   return `
@@ -4978,16 +5050,23 @@ function cancelarEdicionMinimos() {
   renderStock();
 }
 
+// Clave 'r:<id>' (repuesto suelto) o 'g:<id>' (grupo). Un grupo acepta vacío = sin mínimo.
 function marcarMinimoEditado(input) {
-  const id = Number(input.dataset.id);
-  const val = parseFloat(input.value);
-  if (isNaN(val) || val < 0) {
+  const clave = input.dataset.clave;
+  const esGrupo = clave.startsWith('g:');
+  const texto = input.value.trim();
+  const val = parseFloat(texto);
+  if (esGrupo && texto === '') {
+    minimosEditados[clave] = null;
+  } else if (isNaN(val) || val < 0) {
     toast('Mínimo inválido', true);
-    const original = repuestos.find(r => r.id === id);
-    input.value = minimosEditados[id] ?? original?.minimo ?? 0;
+    const original = itemsStock().find(it => it.clave === clave);
+    const previo = clave in minimosEditados ? minimosEditados[clave] : original?.minimo;
+    input.value = previo ?? (esGrupo ? '' : 0);
     return;
+  } else {
+    minimosEditados[clave] = val;
   }
-  minimosEditados[id] = val;
   const el = document.getElementById('minimos-pendientes');
   if (el) el.textContent = Object.keys(minimosEditados).length;
 }
@@ -4997,20 +5076,22 @@ function aplicarMinimoABloque() {
   if (isNaN(val) || val < 0) { toast('Poné un mínimo válido', true); return; }
   if (!stockFiltradosActuales.length) { toast('No hay repuestos filtrados', true); return; }
   const n = stockFiltradosActuales.length;
-  if (!confirm(`¿Aplicar mínimo = ${val} a los ${n} repuesto${n > 1 ? 's' : ''} filtrado${n > 1 ? 's' : ''}?\n\nEsto pisa el mínimo actual de cada uno. No se guarda en la base hasta que toques "Guardar cambios".`)) return;
-  stockFiltradosActuales.forEach(r => { minimosEditados[r.id] = val; });
+  if (!confirm(`¿Aplicar mínimo = ${val} a los ${n} ítem${n > 1 ? 's' : ''} filtrado${n > 1 ? 's' : ''}?\n\nUn grupo de equivalentes cuenta como uno. Esto pisa el mínimo actual de cada uno. No se guarda en la base hasta que toques "Guardar cambios".`)) return;
+  stockFiltradosActuales.forEach(it => { minimosEditados[it.clave] = val; });
   renderStock();
   const el = document.getElementById('minimos-pendientes');
   if (el) el.textContent = Object.keys(minimosEditados).length;
 }
 
 async function guardarMinimosEditados() {
-  const ids = Object.keys(minimosEditados);
-  if (!ids.length) { toast('No hay cambios para guardar'); return; }
+  const claves = Object.keys(minimosEditados);
+  if (!claves.length) { toast('No hay cambios para guardar'); return; }
   try {
-    const resultados = await Promise.allSettled(ids.map(id =>
-      cambiarFilas(sb.from('mant_repuestos').update({ minimo: minimosEditados[id] }).eq('id', Number(id)))
-    ));
+    const resultados = await Promise.allSettled(claves.map(clave => {
+      const [tipo, id] = clave.split(':');
+      const tabla = tipo === 'g' ? 'mant_grupos_repuestos' : 'mant_repuestos';
+      return cambiarFilas(sb.from(tabla).update({ minimo: minimosEditados[clave] }).eq('id', Number(id)));
+    }));
     const fallidos = resultados.filter(r => r.status === 'rejected');
     const exitosos = resultados.length - fallidos.length;
     if (fallidos.length) {
@@ -5030,9 +5111,17 @@ async function guardarMinimosEditados() {
   }
 }
 
-function renderRepuestoCard(r) {
-  const e = estadoRepuesto(r);
-  const cls = e === 'CERO' ? 'cero' : e === 'BAJO' ? 'bajo' : '';
+function clsEstadoStock(e) {
+  return e === 'CERO' ? 'cero' : e === 'BAJO' ? 'bajo' : e === 'SIN_MIN' ? 'sin-min' : '';
+}
+
+function renderItemStock(it) {
+  return it.tipo === 'grupo' ? renderGrupoStockCard(it) : renderRepuestoCard(it.rep, false);
+}
+
+// miembro = true: repuesto dentro de un grupo desplegado (sin color propio: el estado es del grupo)
+function renderRepuestoCard(r, miembro) {
+  const cls = miembro ? 'miembro' : clsEstadoStock(estadoStock(itemDeRepuesto(r)));
   return `
     <div class="stock-card ${cls}">
       <div class="stock-info">
@@ -5040,13 +5129,41 @@ function renderRepuestoCard(r) {
         ${r.codigo ? `<div class="cod">${escape(r.codigo)}</div>` : ''}
         ${r.proveedor ? `<span class="cat">${escape(r.proveedor)}</span>` : ''}
       </div>
-      <div class="stock-cant ${cls}">
+      <div class="stock-cant ${miembro ? '' : cls}">
         <div class="num">${r.cantidad}</div>
-        <div class="min">de ${r.minimo} mín · ${r.unidad}</div>
+        <div class="min">${miembro ? r.unidad : `de ${r.minimo} mín · ${r.unidad}`}</div>
       </div>
       <button class="btn btn-pequeno solo-operador" data-dep="maquinas" onclick="abrirModalMov(${r.id})" title="Ajustar stock">📥📤</button>
       <button class="btn btn-pequeno btn-sec solo-jefe" data-dep="maquinas" onclick="abrirModalRepuesto(${r.id})" title="Editar">✎</button>
     </div>`;
+}
+
+// Una tarjeta por grupo de equivalentes: total y mínimo del grupo; al tocarla se ven los miembros
+function renderGrupoStockCard(it) {
+  const e = estadoStock(it);
+  const cls = clsEstadoStock(e);
+  const abierto = gruposStockAbiertos.has(it.grupo.id);
+  const n = it.miembros.length;
+  return `
+    <div class="stock-grupo${abierto ? ' abierto' : ''}">
+      <div class="stock-card grupo ${cls}" onclick="alternarGrupoStock(${it.grupo.id})" title="${abierto ? 'Ocultar' : 'Ver'} los equivalentes">
+        <div class="stock-info">
+          <div class="nombre">${abierto ? '▾' : '▸'} 🔗 ${escape(it.nombre)}</div>
+          <div class="cod">${n} equivalente${n > 1 ? 's' : ''}: ${it.miembros.map(m => escape(m.codigo || m.nombre)).join(' · ')}</div>
+        </div>
+        <div class="stock-cant ${cls}">
+          <div class="num">${it.cantidad}</div>
+          <div class="min">${it.minimo === null ? 'sin mínimo' : `de ${it.minimo} mín`} · ${escape(it.unidad || '')}</div>
+        </div>
+      </div>
+      ${abierto ? `<div class="stock-miembros">${it.miembros.map(m => renderRepuestoCard(m, true)).join('')}</div>` : ''}
+    </div>`;
+}
+
+function alternarGrupoStock(id) {
+  if (gruposStockAbiertos.has(id)) gruposStockAbiertos.delete(id);
+  else gruposStockAbiertos.add(id);
+  renderStock();
 }
 
 function abrirModalRepuesto(id) {
@@ -5061,8 +5178,25 @@ function abrirModalRepuesto(id) {
   document.getElementById('r-unidad').value = repuestoActual?.unidad || 'unidad';
   document.getElementById('r-proveedor').value = repuestoActual?.proveedor || '';
   document.getElementById('r-notas').value = repuestoActual?.notas || '';
+  const selGrupo = document.getElementById('r-grupo');
+  selGrupo.innerHTML = '<option value="">Ninguno</option>'
+    + gruposRepuestos.map(g => `<option value="${g.id}">${escape(g.nombre)}</option>`).join('')
+    + '<option value="nuevo">➕ Crear nuevo…</option>';
+  selGrupo.value = repuestoActual?.grupo_id ? String(repuestoActual.grupo_id) : '';
+  document.getElementById('r-grupo-nuevo').value = '';
+  repGrupoCambiado();
   document.getElementById('r-borrar').style.display = repuestoActual ? 'inline-flex' : 'none';
   document.getElementById('modal-rep').classList.add('show');
+}
+
+// Con un grupo elegido, el mínimo individual no se usa: se desactiva el campo
+function repGrupoCambiado() {
+  const v = document.getElementById('r-grupo').value;
+  const nuevo = document.getElementById('r-grupo-nuevo');
+  nuevo.style.display = v === 'nuevo' ? '' : 'none';
+  if (v === 'nuevo') nuevo.focus();
+  document.getElementById('r-minimo').disabled = !!v;
+  document.getElementById('r-grupo-nota').style.display = v ? '' : 'none';
 }
 
 function cerrarModalRep() {
@@ -5084,6 +5218,23 @@ async function guardarRepuesto() {
     proveedor: document.getElementById('r-proveedor').value.trim() || null,
     notas: document.getElementById('r-notas').value.trim() || null,
   };
+  // Grupo de equivalentes: ninguno, uno existente o uno nuevo (se crea sin mínimo)
+  const valGrupo = document.getElementById('r-grupo').value;
+  let grupoCreado = null;
+  if (valGrupo === 'nuevo') {
+    const nombreGrupo = document.getElementById('r-grupo-nuevo').value.trim();
+    if (!nombreGrupo) { toast('Falta el nombre del grupo nuevo', true); return; }
+    const clave = s => s.trim().toLowerCase();
+    if (gruposRepuestos.some(g => clave(g.nombre) === clave(nombreGrupo))) {
+      toast('Ya hay un grupo con ese nombre: elegilo de la lista', true); return;
+    }
+    const { data: g, error } = await sb.from('mant_grupos_repuestos').insert(conBarco({ nombre: nombreGrupo })).select().single();
+    if (error) { toast(textoError(error), true); return; }
+    grupoCreado = g;
+    data.grupo_id = g.id;
+  } else {
+    data.grupo_id = valGrupo ? Number(valGrupo) : null;
+  }
   try {
     if (repuestoActual) {
       await cambiarFilas(sb.from('mant_repuestos').update(data).eq('id', repuestoActual.id));
@@ -5097,6 +5248,8 @@ async function guardarRepuesto() {
     await cargarTodo();
   } catch (err) {
     console.error(err);
+    // Si no se pudo guardar el repuesto, el grupo recién creado quedaría vacío: se borra
+    if (grupoCreado) await sb.from('mant_grupos_repuestos').delete().eq('id', grupoCreado.id);
     toast(textoError(err), true);
   }
 }
@@ -5165,16 +5318,23 @@ function filtrosStock() {
     est: document.getElementById('stock-filtro-estado').value,
   };
 }
-// Repuestos que pasan los filtros de la pestaña Stock (pantalla y Excel)
+// Ítems de stock (grupos y repuestos sueltos) que pasan los filtros de la pestaña Stock (pantalla y Excel).
+// Un grupo pasa la búsqueda si coincide su nombre o cualquiera de sus miembros, y se muestra entero.
 function stockFiltrado() {
   const { cat, est } = filtrosStock();
   const buscar = filtrosStock().buscar.toLowerCase();
-  return repuestos.filter(r => {
-    const e = estadoRepuesto(r);
-    if (est === 'BAJO' && e === 'OK') return false;
-    if (est === 'OK' && e !== 'OK') return false;
-    if (cat && r.categoria !== cat) return false;
-    if (buscar && !((r.nombre || '').toLowerCase().includes(buscar) || (r.codigo || '').toLowerCase().includes(buscar) || (r.categoria || '').toLowerCase().includes(buscar))) return false;
+  const coincide = r => (r.nombre || '').toLowerCase().includes(buscar) || (r.codigo || '').toLowerCase().includes(buscar) || (r.categoria || '').toLowerCase().includes(buscar);
+  return itemsStock().filter(it => {
+    const alerta = alertaStock(estadoStock(it));
+    if (est === 'BAJO' && !alerta) return false;
+    if (est === 'OK' && alerta) return false;
+    if (cat && it.categoria !== cat) return false;
+    if (buscar) {
+      const ok = it.tipo === 'grupo'
+        ? it.nombre.toLowerCase().includes(buscar) || it.miembros.some(coincide)
+        : coincide(it.rep);
+      if (!ok) return false;
+    }
     return true;
   });
 }
@@ -5184,17 +5344,21 @@ function exportarStockExcel() {
   if (!repuestos.length) { toast('No hay repuestos para exportar'); return; }
   const filtrados = stockFiltrado();
   if (!filtrados.length) { toast('No hay repuestos con esos filtros para exportar'); return; }
-  const data = filtrados.map(r => ({
+  // Una fila por repuesto; los miembros de un grupo llevan el total, el mínimo y el estado del grupo
+  const textoEstado = { CERO: 'CERO', BAJO: 'BAJO', OK: 'OK', SIN_MIN: 'Sin mínimo' };
+  const data = filtrados.flatMap(it => (it.tipo === 'grupo' ? it.miembros : [it.rep]).map(r => ({
     Nombre: r.nombre,
     Código: r.codigo,
     Categoría: r.categoria,
-    Cantidad: r.cantidad,
-    Mínimo: r.minimo,
+    Grupo: it.tipo === 'grupo' ? it.nombre : '',
+    Cantidad: Number(r.cantidad),
+    'Total grupo': it.tipo === 'grupo' ? it.cantidad : '',
+    Mínimo: it.minimo ?? '',
     Unidad: r.unidad,
-    Estado: estadoRepuesto(r),
+    Estado: textoEstado[estadoStock(it)],
     Proveedor: r.proveedor,
     Notas: r.notas
-  }));
+  })));
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Stock');
   const { buscar, cat, est } = filtrosStock();
