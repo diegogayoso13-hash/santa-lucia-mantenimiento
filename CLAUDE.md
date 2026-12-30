@@ -602,3 +602,21 @@ Every `mant_*` table has RLS enabled, with policies by company, ship and role (s
 - UI text, comments, and variable/function names are in Spanish (matching the vessel's crew); keep new code consistent with that.
 - No dependency manager — new third-party libs are added as CDN `<script>` tags in `<head>`, before `<style>` and **with an exact version** (`sw.js` caches them by URL).
 - XSS: any user-supplied string interpolated into `innerHTML` must go through `escape()`.
+
+## Status and pending work
+
+**Done on 2026-12-30:**
+
+- Equipment ficha history shows the earlier closures of reopened deficiencies.
+- Email alerts to each jefe (Monday summary and criticals), still in test mode.
+- Offline viewing, installable app and the off switch from GitHub, released to the real app. It was tested first in a temporary `/prueba/` copy, already deleted.
+
+**Pending, in this order:**
+
+1. Check that the first weekly email summary arrives on Monday 2027-01-04 at 8:00.
+2. Test offline viewing in the installed real app on the user's Android and on an iPhone.
+3. Automatic, free database backup in a separate private GitHub repo (this is next).
+4. Entering data offline.
+5. Link spare parts to tasks, so stock is deducted automatically.
+6. Fuel consumption alert.
+7. When a domain is bought: verify it in Resend and turn off the alerts' test mode (steps in "Email alerts").
