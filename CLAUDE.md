@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A single-page web app for managing shipboard maintenance on the B/M Santa Lucía (a tugboat), replacing a monthly Excel-sheet workflow. No framework, no build step: the entire app (markup, CSS, JS) lives in `index.html`. Backend is Supabase (Postgres + Auth), loaded via CDN `<script>` tags (`@supabase/supabase-js@2`, `xlsx@0.18.5` for Excel export, `chart.js@4.4.1` for the equipment charts).
+A single-page web app for managing shipboard maintenance on the B/M Santa Lucía (a tugboat), replacing a monthly Excel-sheet workflow. No framework, no build step: the entire app (markup, CSS, JS) lives in `index.html`. Backend is Supabase (Postgres + Auth), loaded via CDN `<script>` tags (`@supabase/supabase-js@2.121.0`, `xlsx@0.18.5` for Excel export, `chart.js@4.4.1` for the equipment charts).
 
 The Supabase project is "Mantenimiento Naval" (`ncughlkgdgigwkggnxri`), which supports several ships, companies and roles (see "Several ships, companies and roles" below). The app moved there on 2026-11-01 (`docs/mudanza.md`, git tag `antes-mudanza`). The old project (`zfoetyauhauztkkltjaz`) is shared with another app in use and kept as a backup: **never write to it, change it or touch its permissions**. There is no separate test version any more.
 
@@ -439,6 +439,29 @@ Since 2026-12-30. Each ship's jefes get by email what's overdue and upcoming in 
   - Without a verified domain, Resend only delivers to the account's own address, so turning test mode off before that makes the jefes' mails fail (they show up as errors).
 - **Resend free plan:** 2 mails per second (the function waits 600 ms between mails), 100 per day, 3.000 per month.
 
+### Offline viewing (sin conexión)
+
+Live since 2026-12-30. View-only. Section `============ SIN CONEXIÓN ============` in `index.html`, plus `sw.js`, `sin-conexion.json` and `docs/sw-apagado.js`. The database isn't involved.
+
+- **Page (`sw.js`):**
+  - It always asks the site first (`cache: 'no-cache'`). The cached page is used only if the site fails or takes over 4 s.
+  - A page is cached only once all its `<head>` scripts are, and only if it has the `<meta name="aplicacion">` marker.
+  - It injects `data-version` (a hash) into `<html>`. `revisarVersion()` compares it with the published one and shows "Hay una versión nueva · Actualizar". It never reloads by itself.
+- **Data:** after each full load, `guardarCopia()` stores the raw results of `cargarTodo()` in IndexedDB (`mant-datos`), keyed by user and ship. `aplicarDatos()` fills the globals from either source. **A new list in `cargarTodo()` must be added to its `datos` object and to `aplicarDatos()`.**
+  - Not stored: photos, Admin data, and ships never opened on that device.
+- **State:** `conexion.sin` means the server doesn't answer (`/auth/v1/health`, not `navigator.onLine`). `datosDe` says where the data on screen comes from. The banner turns red after `COPIA_VIEJA_DIAS` (7).
+- **No false saves:**
+  - `fetchControlado()` is the client's `fetch`. While offline it rejects every write, and a write cut halfway says "revisá antes de repetir". A new RPC that only reads must be listed in `esEscritura()`.
+  - `marcarBotonesSinRed()` greys the buttons with a `.solo-*` role class or whose `onclick` matches `FUNCIONES_QUE_GUARDAN`; tapping one explains why.
+  - The future offline queue goes in `fetchControlado()`.
+- **Reconnecting:** `reintentarConexion()` reloads everything. If something is open (`hayAlgoAbierto()`), it re-enables saving and waits until it's closed (`refrescoPendiente`).
+- **Session:** an expired session offline still shows the copy. If the server rejects it, `sesionTerminada()` shows the login and deletes the copy. "Salir" closes only this device (`scope: 'local'`) and deletes the copy, also offline.
+- **Off switch, from GitHub:** set `"activo": false` in `sin-conexion.json`. Each device cleans itself the next time it opens the app online, and the app works as before. If `sw.js` itself is broken, also replace its content with `docs/sw-apagado.js`.
+- **`/prueba/`** was a temporary test copy on the same site, deleted on 2026-12-30. The code still supports it: to test something on a phone before releasing it, copy `index.html`, `sw.js`, `sin-conexion.json`, `manifest.webmanifest` (with another name) and `icons/` into `prueba/`, and delete the folder afterwards. It uses the real database.
+  - Everything it stores ends in `-prueba` (`SUFIJO`), so every `localStorage` key must go through `claveLocal()`.
+  - Once the folder is deleted, the device cleans up when `/prueba/` or the real app is opened online. The icon is uninstalled by hand.
+- Service workers need https or `localhost`; with `file://` the page isn't cached.
+
 ### Dates
 
 Older code computes "today" with `new Date().toISOString().split('T')[0]`, which is UTC and rolls over to tomorrow after 21:00 in Uruguay (UTC-3). New code uses `hoyLocalISO()` and `sumarDias()` (defined in the Deficiencias section); prefer those for new date logic.
@@ -577,5 +600,5 @@ Every `mant_*` table has RLS enabled, with policies by company, ship and role (s
 ## Conventions
 
 - UI text, comments, and variable/function names are in Spanish (matching the vessel's crew); keep new code consistent with that.
-- No dependency manager — new third-party libs are added as CDN `<script>` tags in `<head>`.
+- No dependency manager — new third-party libs are added as CDN `<script>` tags in `<head>`, before `<style>` and **with an exact version** (`sw.js` caches them by URL).
 - XSS: any user-supplied string interpolated into `innerHTML` must go through `escape()`.
