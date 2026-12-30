@@ -716,6 +716,7 @@
   .hist-item.hist-def, .hist-item.hist-aceite { cursor: default; }
   .hist-item.hist-def { cursor: pointer; }
   .hist-item.hist-def:hover { background: var(--gris-1); }
+  .hist-item.hist-cierre-ant { opacity: 0.75; border-left: 4px solid var(--gris-3); }
   .hist-item.def-abierta { border-left: 4px solid var(--ambar); background: #fff8e6; }
   .hist-item.def-abierta.urgente { border-left-color: var(--rojo); background: #fde0df; }
   .hist-item .tipo-hist { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--texto-suave); }
@@ -9548,7 +9549,8 @@ function renderGraficosEquipo(eq, tareasEq, histEq) {
 
 // ============ HISTORIAL DEL EQUIPO (ficha) ============
 // Línea de tiempo de la ficha: tareas realizadas (mant_historial), deficiencias del equipo (mant_deficiencias) y
-// rellenos/cambios de aceite (mant_rellenos, solo si se ve Consumos: puedeVerCombustible). Las deficiencias abiertas
+// rellenos/cambios de aceite (mant_rellenos, solo si se ve Consumos: puedeVerCombustible), más un renglón por cada
+// cierre anterior de una deficiencia reabierta (mant_deficiencias_reaperturas). Las deficiencias abiertas
 // van arriba (críticas primero, después por fecha límite); el resto, lo más nuevo primero. Solo muestra: no cambia datos.
 let filtroHistFicha = 'todo';   // 'todo' | 'tareas' | 'deficiencias' | 'aceite'
 const TIPO_FILTRO_HIST = { tareas: 'tarea', deficiencias: 'def', aceite: 'aceite' };
@@ -9563,8 +9565,13 @@ function itemsHistorialEquipo(eq) {
     .sort((a, b) => (a.critica === b.critica ? 0 : a.critica ? -1 : 1) || a.fecha_limite.localeCompare(b.fecha_limite))
     .map(d => ({ tipo: 'def', fecha: d.fecha_detectada, d }));
   const cerradas = defs.filter(d => d.estado !== 'abierta').map(d => ({ tipo: 'def', fecha: d.fecha_detectada, d }));
+  // Cierres anteriores de deficiencias que se reabrieron: uno por reapertura, en la fecha de ese cierre.
+  // Van por el equipo actual de la deficiencia, así que siguen a la deficiencia si se la cambia de equipo.
+  const defsPorId = Object.fromEntries(defs.map(d => [d.id, d]));
+  const cierresAnt = reaperturasDef.filter(r => defsPorId[r.deficiencia_id] && r.fecha_cierre_anterior)
+    .map(r => ({ tipo: 'def', cierreAnterior: true, fecha: r.fecha_cierre_anterior, d: defsPorId[r.deficiencia_id], r }));
   const aceite = puedeVerCombustible() ? rellenos.filter(r => r.equipo_id === eq.id).map(r => ({ tipo: 'aceite', fecha: r.fecha, r })) : [];
-  const resto = [...tareasIt, ...cerradas, ...aceite].sort((a, b) => b.fecha.localeCompare(a.fecha));
+  const resto = [...tareasIt, ...cerradas, ...cierresAnt, ...aceite].sort((a, b) => b.fecha.localeCompare(a.fecha));
   return { abiertas, resto, cuentas: { todo: abiertas.length + resto.length, tareas: tareasIt.length, deficiencias: defs.length, aceite: aceite.length } };
 }
 function filtrarHist(lista) {
@@ -9590,6 +9597,19 @@ function htmlItemHist(i) {
         </div>
         <div class="hist-hrs">${h.hrs_equipo != null ? h.hrs_equipo + ' hrs' : ''}</div>
         <button class="btn btn-pequeno btn-sec hist-editar solo-jefe"${attrDepto(deptoTarea(i.t))} onclick="abrirModalHist(${h.id})" title="Corregir o borrar este registro">✏️</button>
+      </div>`;
+  }
+  if (i.cierreAnterior) {
+    const d = i.d, r = i.r;
+    return `
+      <div class="hist-item hist-def hist-cierre-ant" onclick="abrirDetalleDef(${d.id})" title="Ver el detalle de la deficiencia">
+        ${htmlFechaHist(r.fecha_cierre_anterior)}
+        <div class="hist-info">
+          <div class="tipo-hist">✔ Deficiencia ${numeroDef(d)} · cierre anterior (reabierta)</div>
+          <div class="tarea">${escape(d.descripcion)}</div>
+          <div class="notas">Resuelta el ${fmtFechaDMA(r.fecha_cierre_anterior)} por ${escape(nombreUsuarioComb(r.cerrada_por_anterior) || '—')}: ${escape(r.accion_anterior || '')}</div>
+          <div class="por">Reabierta el ${fmtFechaHora(r.reabierta_en)} por ${escape(nombreUsuarioComb(r.reabierta_por) || '—')}</div>
+        </div>
       </div>`;
   }
   if (i.tipo === 'def') {
@@ -9717,6 +9737,11 @@ function exportarHistorialEquipo() {
   const vacia = { Fecha: null, Tipo: null, Descripción: null, Estado: null, Crítica: null, 'Hrs equipo': null, Litros: null,
     Por: null, 'Cierre (fecha)': null, 'Cerrada por': null, 'Acción o notas': null };
   const data = items.map(i => {
+    if (i.cierreAnterior) return { ...vacia, Fecha: i.r.fecha_cierre_anterior, Tipo: `Deficiencia ${numeroDef(i.d)}`,
+      Descripción: i.d.descripcion, Estado: `Cierre anterior (reabierta el ${fmtFechaHora(i.r.reabierta_en)})`,
+      Crítica: i.d.critica ? 'Sí' : 'No', 'Cierre (fecha)': i.r.fecha_cierre_anterior,
+      'Cerrada por': nombreUsuarioComb(i.r.cerrada_por_anterior) || '—',
+      'Acción o notas': i.r.accion_anterior };
     if (i.tipo === 'tarea') return { ...vacia, Fecha: i.h.fecha_realizado, Tipo: 'Tarea',
       Descripción: i.t ? i.t.tarea + (i.t.activa ? '' : ' (dada de baja)') : '', Estado: 'Realizada',
       'Hrs equipo': i.h.hrs_equipo, Por: i.h.realizado_por, 'Acción o notas': i.h.notas };

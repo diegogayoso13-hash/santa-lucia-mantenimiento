@@ -148,6 +148,7 @@ Each save also inserts one `mant_lecturas_horas` row per equipment (including th
   - completed tasks (`mant_historial`, with the ✏️ fix button);
   - the equipment's deficiencies (`mant_deficiencias` by `equipo_id`, placed by `fecha_detectada`);
   - oil top-ups and changes (`mant_rellenos`). These appear only when `puedeVerCombustible()`, like the rest of Consumos.
+  - one greyed row per earlier closure of a reopened deficiency (`mant_deficiencias_reaperturas`, `cierreAnterior: true`), dated `fecha_cierre_anterior`, with the action, who closed it and when it was reopened. It's shown even while the deficiency is open again, follows the deficiency's current `equipo_id`, appears under Todo/Deficiencias (the Deficiencias count still counts deficiencies, not rows) and in the ficha's Excel. It never counts in "Mantenim. hechos" or the charts.
 - **Order** (`itemsHistorialEquipo()`): open deficiencies first (critical, then by deadline; red when critical or overdue), then everything else newest first.
 - **Filter:** Todo / Tareas / Deficiencias / Aceite (`filtroHistFicha`, reset when opening a ficha), with counts.
 - **Deficiency detail:** tapping a deficiency opens the read-only `#modal-def-detalle` (`abrirDetalleDef()`), with "Cerrar" / "Editar" for open ones, using the Deficiencias tab modals.
