@@ -101,6 +101,28 @@
   .admin-item .acciones { display: flex; gap: 6px; flex-wrap: wrap; }
   .badge-aviso { display: inline-block; background: #fdf0d8; color: #8a5a00; font-size: 11px; font-weight: 600;
     padding: 2px 8px; border-radius: 10px; margin-left: 6px; }
+  /* Avisos por mail (Admin) */
+  .av-modo { border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; display: flex; gap: 12px;
+    align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .av-modo.prueba { background: #fff3cd; border: 1px solid #e0c36a; }
+  .av-modo.real { background: #e6f4ec; border: 1px solid #9fcfb3; }
+  .av-modo .titulo { font-weight: 700; color: var(--azul-profundo); }
+  .av-modo .detalle { font-size: 13px; color: var(--texto); margin-top: 2px; }
+  .av-subtitulo { font-size: 15px; color: var(--azul-profundo); margin: 20px 0 8px; }
+  .av-resultado { font-size: 14px; margin-top: 10px; width: 100%; }
+  .av-resultado.ok { color: var(--verde); }
+  .av-resultado.error { color: var(--rojo); }
+  .av-resultado ul { margin: 6px 0 0 18px; padding: 0; color: var(--texto); }
+  .av-resultado li { margin: 3px 0; }
+  .interruptor { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; user-select: none; }
+  .interruptor input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .interruptor .riel { width: 40px; height: 22px; border-radius: 11px; background: var(--gris-3); position: relative; transition: background .15s; flex: none; }
+  .interruptor .riel::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+    background: white; transition: left .15s; }
+  .interruptor input:checked + .riel { background: var(--verde); }
+  .interruptor input:checked + .riel::after { left: 21px; }
+  .interruptor input:focus-visible + .riel { outline: 2px solid var(--acento); outline-offset: 2px; }
+  .interruptor input:disabled + .riel { opacity: .5; }
   .clave-temp { font-family: ui-monospace, Consolas, monospace; font-size: 24px; font-weight: 700; letter-spacing: 0.06em;
     text-align: center; background: var(--gris-1); border: 1px dashed var(--gris-3); border-radius: 10px; padding: 14px; margin: 10px 0;
     color: var(--azul-profundo); user-select: all; word-break: break-all; }
@@ -1193,6 +1215,7 @@
       <button class="tab solo-combustible" data-tab="rellenos" data-seccion="combustible">🛢️ Rellenos</button>
       <button class="tab solo-admin" data-tab="admin-barcos" data-seccion="admin">🚢 Barcos</button>
       <button class="tab solo-admin" data-tab="admin-usuarios" data-seccion="admin">👥 Usuarios</button>
+      <button class="tab solo-admin" data-tab="admin-avisos" data-seccion="admin">📧 Avisos</button>
     </div>
   </div>
 </nav>
@@ -1505,6 +1528,25 @@
       <button class="btn solo-admin" onclick="abrirModalUsuario(null)">➕ Agregar usuario</button>
     </div>
     <div id="admin-usuarios-lista"></div>
+  </section>
+
+  <section class="section" id="sec-admin-avisos">
+    <h2 class="panel-titulo">Avisos por mail</h2>
+    <div id="av-modo"></div>
+    <div class="admin-item">
+      <div>
+        <div class="titulo">Probar ahora</div>
+        <div class="detalle" id="av-probar-detalle"></div>
+      </div>
+      <div class="acciones">
+        <button class="btn solo-admin" id="av-btn-probar" onclick="probarAvisos()">📧 Probar ahora</button>
+      </div>
+      <div class="av-resultado" id="av-resultado"></div>
+    </div>
+    <h3 class="av-subtitulo">Quién los recibe</h3>
+    <div id="av-usuarios"></div>
+    <h3 class="av-subtitulo">Últimos envíos</h3>
+    <div id="av-envios"></div>
   </section>
 </main>
 
@@ -10074,7 +10116,7 @@ async function crearBarco(ficha) {
 }
 
 async function cargarUsuariosEmpresa() {
-  if (!puedeAdministrar()) { usuariosEmpresa = []; renderAdminUsuarios(); return; }
+  if (!puedeAdministrar()) { usuariosEmpresa = []; renderAdminUsuarios(); avisosConfig = null; renderAvisos(); return; }
   const E = barcoActual.empresa_id;
   const [{ data: acc, error: e1 }, { data: perf, error: e2 }] = await Promise.all([
     sb.from('mant_accesos').select('user_id, barco_id, rol, departamento').eq('empresa_id', E),
@@ -10093,6 +10135,7 @@ async function cargarUsuariosEmpresa() {
     .map(u => ({ ...u, email: perfiles[u.user_id]?.email || '(sin email)', debe_cambiar_clave: !!perfiles[u.user_id]?.debe_cambiar_clave }))
     .sort((a, b) => NIVEL_ROL[b.rol] - NIVEL_ROL[a.rol] || a.email.localeCompare(b.email));
   renderAdminUsuarios();
+  await cargarAvisosEmpresa();
 }
 
 function renderAdminUsuarios() {
@@ -10205,6 +10248,206 @@ async function quitarAccesoUsuario(userId) {
     await cargarUsuariosEmpresa();
   } catch (err) {
     toast(textoErrorClaro(err), true);
+  }
+}
+
+// ============ AVISOS POR MAIL ============
+// Solo admin_empresa (RLS: mant_priv.empresas_admin()). Los mails los arma y manda la Edge Function mant-avisos
+// (source en supabase/functions/mant-avisos/). Acá: modo prueba (mant_avisos_config), quién los recibe
+// (mant_avisos_usuarios: sin fila = recibe) y "Probar ahora", que llama a la función con la sesión del admin:
+// la función manda siempre en modo prueba y solo a la empresa del admin.
+let avisosConfig = null;     // { empresa_id, modo_prueba, mail_prueba } o null
+let avisosPrefs = {};        // user_id → recibe (false = apagado)
+let avisosEnvios = [];       // últimas filas de mant_avisos_enviados
+let probandoAvisos = false;
+
+async function cargarAvisosEmpresa() {
+  if (!puedeAdministrar()) { avisosConfig = null; renderAvisos(); return; }
+  const E = barcoActual.empresa_id;
+  const [{ data: cfg, error: e1 }, { data: prefs, error: e2 }, { data: env, error: e3 }] = await Promise.all([
+    sb.from('mant_avisos_config').select('empresa_id, modo_prueba, mail_prueba').eq('empresa_id', E).maybeSingle(),
+    sb.from('mant_avisos_usuarios').select('user_id, recibe').eq('empresa_id', E),
+    sb.from('mant_avisos_enviados').select('id, barco_id, tipo, user_id, enviado_a, en_prueba, resend_id, enviado_en')
+      .eq('empresa_id', E).order('enviado_en', { ascending: false }).order('id', { ascending: false }).limit(100),
+  ]);
+  if (e1 || e2 || e3) { console.error(e1 || e2 || e3); toast('No se pudo cargar la configuración de avisos', true); }
+  avisosConfig = cfg || null;
+  avisosPrefs = Object.fromEntries((prefs || []).map(p => [p.user_id, p.recibe]));
+  avisosEnvios = env || [];
+  renderAvisos();
+}
+
+// Qué le llega a cada usuario (mismas reglas que la función)
+function textoQueRecibe(u) {
+  const nombreBarco = id => (barcosDisponibles.find(b => b.id === id) || {}).nombre || `Barco ${id}`;
+  if (u.rol === 'admin_empresa') return 'Resumen de la flota los lunes, y los críticos que no tienen un jefe que los reciba';
+  if (u.rol === 'jefe') return `Resumen de los lunes y críticos de ${u.departamento ? escape(u.departamento) : 'todo el barco'} · ${u.barcos.map(nombreBarco).map(escape).join(', ')}`;
+  return 'No recibe avisos: solo les llegan a los jefes y al admin';
+}
+
+function renderAvisos() {
+  const modo = document.getElementById('av-modo');
+  const usu = document.getElementById('av-usuarios');
+  const env = document.getElementById('av-envios');
+  const det = document.getElementById('av-probar-detalle');
+  if (!modo) return;
+  if (!puedeAdministrar()) { modo.innerHTML = usu.innerHTML = env.innerHTML = det.innerHTML = ''; return; }
+  const c = avisosConfig;
+  if (!c) {
+    modo.innerHTML = '<div class="empty">Esta empresa todavía no tiene configurados los avisos por mail.</div>';
+  } else if (c.modo_prueba) {
+    modo.innerHTML = `<div class="av-modo prueba">
+      <div><div class="titulo">🧪 Modo prueba: prendido</div>
+        <div class="detalle">Todos los mails van solo a <b>${escape(c.mail_prueba)}</b>. Arriba de cada uno dice para quién sería.</div></div>
+      <button class="btn btn-sec btn-pequeno" onclick="cambiarModoPrueba(false)">Apagar modo prueba…</button></div>`;
+  } else {
+    modo.innerHTML = `<div class="av-modo real">
+      <div><div class="titulo">📨 Modo prueba: apagado</div>
+        <div class="detalle">Los avisos les llegan de verdad a cada jefe y al admin.</div></div>
+      <button class="btn btn-sec btn-pequeno" onclick="cambiarModoPrueba(true)">Volver a modo prueba</button></div>`;
+  }
+  if (c) modo.innerHTML += `<div class="admin-item">
+      <div>
+        <div class="titulo">Mail de prueba</div>
+        <div class="detalle"><b>${escape(c.mail_prueba)}</b> · adonde van los mails en modo prueba y con "Probar ahora". Tiene que ser el mail de tu cuenta de Resend.</div>
+      </div>
+      <div class="acciones"><button class="btn btn-sec btn-pequeno solo-admin" onclick="cambiarMailPrueba()">✏️ Cambiar</button></div>
+    </div>`;
+  det.innerHTML = c
+    ? `Manda ya mismo, siempre en modo prueba y solo a <b>${escape(c.mail_prueba)}</b>: los resúmenes (aunque no sea lunes) y los críticos que todavía no se avisaron en prueba. Cada crítico sale una sola vez.`
+    : '';
+  document.getElementById('av-btn-probar').disabled = !c || probandoAvisos;
+
+  usu.innerHTML = usuariosEmpresa.map(u => {
+    const recibeAlgo = u.rol === 'admin_empresa' || u.rol === 'jefe';
+    const recibe = avisosPrefs[u.user_id] !== false;
+    return `<div class="admin-item">
+      <div>
+        <div class="titulo">${escape(u.email)}${u.user_id === usuarioId ? ' <span style="font-weight:400;color:var(--texto-suave)">(vos)</span>' : ''}</div>
+        <div class="detalle">${NOMBRE_ROL[u.rol]}${u.departamento ? ' de ' + escape(u.departamento) : ''} · ${textoQueRecibe(u)}</div>
+      </div>
+      <div class="acciones">${recibeAlgo ? `
+        <label class="interruptor" title="Avisos por mail">
+          <input type="checkbox"${recibe ? ' checked' : ''}${c ? '' : ' disabled'} onchange="cambiarRecibeAvisos('${u.user_id}', this)">
+          <span class="riel"></span><span>${recibe ? 'Recibe avisos' : 'Avisos apagados'}</span>
+        </label>` : ''}
+      </div>
+    </div>`;
+  }).join('') || '<div class="empty">No hay usuarios</div>';
+
+  // Últimos envíos: un crítico con varias cosas son varias filas del mismo mail (mismo resend_id)
+  const mails = [];
+  const porMail = {};
+  avisosEnvios.forEach(f => {
+    const k = f.resend_id || 'fila-' + f.id;
+    if (!porMail[k]) mails.push(porMail[k] = { ...f, cosas: 0 });
+    porMail[k].cosas++;
+  });
+  const emailDe = id => (usuariosEmpresa.find(u => u.user_id === id) || {}).email || '(usuario sin acceso)';
+  const nombreBarco = id => id ? ((barcosDisponibles.find(b => b.id === id) || {}).nombre || `Barco ${id}`) : '';
+  const TIPO = { resumen: 'Resumen', resumen_admin: 'Resumen de la flota', critico: 'Crítico' };
+  env.innerHTML = mails.slice(0, 15).map(m => {
+    const cuando = new Date(m.enviado_en).toLocaleString('es-UY', { timeZone: 'America/Montevideo',
+      day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return `<div class="admin-item" style="padding:10px 14px">
+      <div>
+        <div class="titulo" style="font-size:14px">${TIPO[m.tipo] || escape(m.tipo)}${m.tipo === 'critico' ? ` (${m.cosas})` : ''}${m.barco_id ? ' · ' + escape(nombreBarco(m.barco_id)) : ''}${m.en_prueba ? '<span class="badge-aviso">Prueba</span>' : ''}</div>
+        <div class="detalle">${cuando} · para ${escape(emailDe(m.user_id))}${m.en_prueba ? ' · salió a ' + escape(m.enviado_a) : ''}</div>
+      </div>
+    </div>`;
+  }).join('') || '<div class="empty">Todavía no salió ningún aviso</div>';
+}
+
+async function cambiarModoPrueba(prender) {
+  if (!puedeAdministrar() || !avisosConfig) return;
+  if (!prender && !confirm(
+    '¿Apagar el modo prueba?\n\n' +
+    'Desde ahora los avisos les llegan de verdad a cada jefe y al admin, y los críticos ya avisados en prueba se les vuelven a mandar a ellos (una vez).\n\n' +
+    'IMPORTANTE: hace falta un dominio propio verificado en Resend. Sin dominio, Resend solo deja mandar a tu propio mail y los mails a los jefes van a fallar.\n\n' +
+    '¿Ya tenés el dominio verificado en Resend?')) return;
+  try {
+    const { data, error } = await sb.from('mant_avisos_config')
+      .update({ modo_prueba: prender, actualizado_en: new Date().toISOString() })
+      .eq('empresa_id', avisosConfig.empresa_id).select('empresa_id');
+    if (error) throw error;
+    if (!data || !data.length) { toast('No se guardó: no tenés permiso para esto', true); return; }
+    toast(prender ? '✓ Modo prueba prendido: los mails van solo a ' + avisosConfig.mail_prueba : '✓ Modo prueba apagado');
+    await cargarAvisosEmpresa();
+  } catch (err) {
+    toast(textoError(err), true);
+  }
+}
+
+async function cambiarMailPrueba() {
+  if (!puedeAdministrar() || !avisosConfig) return;
+  const actual = avisosConfig.mail_prueba;
+  const nuevo = (prompt('Mail de prueba (el de tu cuenta de Resend):', actual) || '').trim().toLowerCase();
+  if (!nuevo || nuevo === actual.toLowerCase()) return;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nuevo)) { toast('Poné un email válido', true); return; }
+  try {
+    const { data, error } = await sb.from('mant_avisos_config')
+      .update({ mail_prueba: nuevo, actualizado_en: new Date().toISOString() })
+      .eq('empresa_id', avisosConfig.empresa_id).select('empresa_id');
+    if (error) throw error;
+    if (!data || !data.length) { toast('No se guardó: no tenés permiso para esto', true); return; }
+    toast('✓ Mail de prueba: ' + nuevo);
+  } catch (err) {
+    toast(textoError(err), true);
+  }
+  await cargarAvisosEmpresa();   // muestra siempre lo que quedó guardado
+}
+
+async function cambiarRecibeAvisos(userId, check) {
+  if (!puedeAdministrar() || !avisosConfig) return;
+  const recibe = check.checked;
+  check.disabled = true;
+  try {
+    const { data, error } = await sb.from('mant_avisos_usuarios')
+      .upsert({ empresa_id: avisosConfig.empresa_id, user_id: userId, recibe, actualizado_en: new Date().toISOString() },
+              { onConflict: 'empresa_id,user_id' })
+      .select('user_id');
+    if (error) throw error;
+    if (!data || !data.length) throw new Error('No se guardó: no tenés permiso para esto');
+    avisosPrefs[userId] = recibe;
+    const u = usuariosEmpresa.find(x => x.user_id === userId);
+    toast(`✓ ${u ? u.email : 'Usuario'}: avisos ${recibe ? 'prendidos' : 'apagados'}`);
+  } catch (err) {
+    check.checked = !recibe;
+    toast(err instanceof Error && !err.code ? err.message : textoError(err), true);
+  }
+  renderAvisos();
+}
+
+async function probarAvisos() {
+  if (!puedeAdministrar() || !avisosConfig || probandoAvisos) return;
+  if (!confirm(`¿Mandar ahora los avisos de prueba?\n\nVan todos a ${avisosConfig.mail_prueba}.`)) return;
+  const res = document.getElementById('av-resultado');
+  probandoAvisos = true;
+  document.getElementById('av-btn-probar').disabled = true;
+  res.className = 'av-resultado';
+  res.textContent = 'Mandando… (puede tardar unos segundos)';
+  try {
+    const { data, error } = await sb.functions.invoke('mant-avisos', { body: {} });
+    if (error) {
+      let msg = 'No se pudo llamar a la función de avisos. Probá de nuevo.';
+      try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch (e) {}
+      throw new Error(msg);
+    }
+    const enviados = (data && data.enviados) || [];
+    const errores = (data && data.errores) || [];
+    const lista = enviados.map(m => `<li>${escape(m.asunto)} <span style="color:var(--texto-suave)">(sería para ${escape(m.para)})</span></li>`).join('');
+    let html = enviados.length
+      ? `<b>✓ ${enviados.length === 1 ? 'Salió 1 mail' : `Salieron ${enviados.length} mails`} a ${[...new Set(enviados.map(m => m.enviado_a))].map(escape).join(', ')}</b><ul>${lista}</ul>`
+      : '<b>No salió ningún mail:</b> no hay nada pendiente para avisar, o los críticos ya se avisaron en prueba (salen una sola vez).';
+    if (errores.length) html += `<div style="color:var(--rojo);margin-top:8px"><b>✗ ${errores.length === 1 ? 'Hubo 1 error' : `Hubo ${errores.length} errores`}:</b><ul>${errores.map(e => `<li>${escape(e)}</li>`).join('')}</ul></div>`;
+    res.className = 'av-resultado ' + (errores.length ? 'error' : 'ok');
+    res.innerHTML = html;
+  } catch (err) {
+    res.className = 'av-resultado error';
+    res.innerHTML = `<b>✗ ${escape(err.message || String(err))}</b>`;
+  } finally {
+    probandoAvisos = false;
+    await cargarAvisosEmpresa();
   }
 }
 

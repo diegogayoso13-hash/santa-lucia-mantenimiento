@@ -2063,3 +2063,260 @@ GRANT EXECUTE ON FUNCTION mant_priv.certificado_equipo_permitido() TO authentica
 CREATE TRIGGER mant_certificados_equipo_permitido
   BEFORE INSERT OR UPDATE OF equipo_id, departamento ON public.mant_certificados
   FOR EACH ROW EXECUTE FUNCTION mant_priv.certificado_equipo_permitido();
+
+-- =============== AVISOS POR MAIL ===============
+-- Pasos 1 y 2 (2026-12-30). Origen: supabase/migrations/avisos_1_tablas.sql y avisos_2_items.sql.
+-- mant_avisos_config / mant_avisos_usuarios / mant_avisos_enviados son por empresa (no llevan barco_id, como
+-- mant_accesos): las ve y cambia solo el admin; lo enviado lo escribe solo la Edge Function mant-avisos.
+CREATE TABLE public.mant_avisos_config (
+  empresa_id INTEGER PRIMARY KEY REFERENCES public.mant_empresas(id) ON DELETE CASCADE,
+  modo_prueba BOOLEAN NOT NULL DEFAULT true,
+  mail_prueba TEXT NOT NULL,
+  actualizado_en TIMESTAMPTZ DEFAULT now()
+);
+
+-- Avisos prendidos/apagados por usuario y empresa. Sin fila = prendidos.
+CREATE TABLE public.mant_avisos_usuarios (
+  empresa_id INTEGER NOT NULL REFERENCES public.mant_empresas(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  recibe BOOLEAN NOT NULL DEFAULT true,
+  actualizado_en TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (empresa_id, user_id)
+);
+
+-- Registro de lo enviado. Un aviso crítico (clave = qué cosa y qué vencimiento) se manda una sola vez
+-- por destinatario y por modo: una vez en prueba y, al apagar la prueba, una vez de verdad.
+CREATE TABLE public.mant_avisos_enviados (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  empresa_id INTEGER NOT NULL REFERENCES public.mant_empresas(id) ON DELETE CASCADE,
+  barco_id INTEGER REFERENCES public.mant_buque(id) ON DELETE CASCADE,   -- NULL en el resumen del admin
+  tipo TEXT NOT NULL CHECK (tipo IN ('resumen', 'resumen_admin', 'critico')),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,     -- para quién era
+  enviado_a TEXT NOT NULL,                                               -- a qué mail salió de verdad
+  clave TEXT,                                                            -- solo en 'critico'
+  en_prueba BOOLEAN NOT NULL,
+  resend_id TEXT,
+  enviado_en TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK ((tipo = 'critico') = (clave IS NOT NULL))
+);
+CREATE UNIQUE INDEX mant_avisos_enviados_critico_unico
+  ON public.mant_avisos_enviados (user_id, clave, en_prueba) WHERE tipo = 'critico';
+CREATE INDEX idx_mant_avisos_enviados_empresa ON public.mant_avisos_enviados (empresa_id, enviado_en DESC);
+
+-- Reglas: solo el admin de la empresa ve y cambia la configuración y los interruptores;
+-- el registro lo ve el admin y solo lo escribe la función de avisos (service role).
+ALTER TABLE public.mant_avisos_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mant_avisos_usuarios ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mant_avisos_enviados ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON public.mant_avisos_config, public.mant_avisos_usuarios, public.mant_avisos_enviados FROM anon, authenticated;
+GRANT SELECT, UPDATE ON public.mant_avisos_config TO authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.mant_avisos_usuarios TO authenticated;
+GRANT SELECT ON public.mant_avisos_enviados TO authenticated;
+
+CREATE POLICY mant_avisos_config_ver ON public.mant_avisos_config FOR SELECT TO authenticated
+  USING (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]));
+CREATE POLICY mant_avisos_config_modificar ON public.mant_avisos_config FOR UPDATE TO authenticated
+  USING (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]))
+  WITH CHECK (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]));
+
+CREATE POLICY mant_avisos_usuarios_ver ON public.mant_avisos_usuarios FOR SELECT TO authenticated
+  USING (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]));
+CREATE POLICY mant_avisos_usuarios_agregar ON public.mant_avisos_usuarios FOR INSERT TO authenticated
+  WITH CHECK (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]));
+CREATE POLICY mant_avisos_usuarios_modificar ON public.mant_avisos_usuarios FOR UPDATE TO authenticated
+  USING (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]))
+  WITH CHECK (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]));
+
+CREATE POLICY mant_avisos_enviados_ver ON public.mant_avisos_enviados FOR SELECT TO authenticated
+  USING (empresa_id = ANY ((SELECT mant_priv.empresas_admin())::INTEGER[]));
+
+-- La función de avisos (service role) lee la configuración y los interruptores, y anota lo enviado
+GRANT SELECT ON public.mant_avisos_config, public.mant_avisos_usuarios TO service_role;
+GRANT SELECT, INSERT ON public.mant_avisos_enviados TO service_role;
+
+-- Configuración inicial: cada empresa arranca en modo prueba, con el mail de su admin (sale de la base,
+-- no está escrito acá). Si una empresa tuviera más de un admin, toma el primero que se dio de alta.
+INSERT INTO public.mant_avisos_config (empresa_id, mail_prueba)
+SELECT DISTINCT ON (a.empresa_id) a.empresa_id, p.email
+  FROM public.mant_accesos a
+  JOIN public.mant_perfiles p ON p.user_id = a.user_id
+ WHERE a.rol = 'admin_empresa'
+ ORDER BY a.empresa_id, a.creado_en, a.id;
+
+-- Paso 2 de avisos por mail: la función que arma la lista de lo que hay que avisar. Solo lee.
+-- Copia las reglas de index.html (si cambian allá, cambiarlas acá también):
+--   Tareas: calcularEstado() / estadoPorHoras() / estadoPorFecha(), umbralProximoHrs/Dias() y las
+--     constantes PROXIMO_* (10% del intervalo; mínimo 30 hrs / 7 días; sin intervalo 100 hrs / 30 días).
+--     Solo activas y de equipos activos (las de equipos dados de baja están en pausa). 'ambos': manda el peor.
+--     Por fecha, el día del vencimiento ya es VENCIDO (diasEntre <= 0).
+--   Certificados: estadoCert(). Activos, sin los documentos de tripulantes dados de baja. VENCIDO si la fecha
+--     es anterior a hoy; PROXIMO si faltan dias_aviso días o menos. Sin fecha: no entra.
+--   Deficiencias: abiertas. VENCIDO si la fecha límite es anterior a hoy (defVencida); PROXIMO si vence
+--     en los próximos 30 días (pedido para los mails; la app no tiene "por vencer" de deficiencias).
+--   Postergadas (estaPostergada: postergada_hasta >= hoy): salen con postergada = true, sea cual sea su estado,
+--     igual que renderPostergadasDashboard(), para la línea "N postergadas". Las deficiencias no se postergan.
+--   Departamento: tareas y deficiencias, el de su equipo; certificados, el suyo. NULL = sin departamento.
+--   "Hoy" es la fecha de Uruguay.
+-- critico = lo que dispara el aviso inmediato: tarea de prioridad ALTA vencida, certificado vencido,
+--   deficiencia crítica vencida (nunca si está postergada).
+-- clave = qué cosa y qué vencimiento: si se registra/renueva y vuelve a vencer, es un aviso nuevo.
+-- Solo la puede ejecutar la función de avisos (service_role): ni la app ni nadie de afuera.
+
+CREATE FUNCTION public.mant_avisos_items()
+RETURNS TABLE (
+  empresa_id INTEGER, barco_id INTEGER, barco TEXT, departamento TEXT,
+  tipo TEXT, item_id BIGINT, estado TEXT, postergada BOOLEAN, postergada_hasta DATE,
+  critico BOOLEAN, clave TEXT,
+  titulo TEXT, detalle TEXT, prioridad TEXT,
+  vence_fecha DATE, dias INTEGER, hrs NUMERIC
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+WITH hoy AS (SELECT (now() AT TIME ZONE 'America/Montevideo')::date AS fecha),
+
+tareas AS (
+  SELECT t.*, e.departamento AS depto, e.nombre AS equipo_nombre,
+         -- cadaHrs() / cadaMeses(), con el respaldo de periodicidad para tareas viejas
+         coalesce(t.cada_hrs::numeric,
+                  CASE WHEN t.unidad = 'hrs' THEN substring(t.periodicidad from '^\s*(\d+(?:\.\d+)?)')::numeric END) AS c_hrs,
+         coalesce(t.cada_meses::numeric,
+                  CASE WHEN t.unidad = 'fecha' THEN
+                    CASE lower(btrim(regexp_replace(t.periodicidad, '\s+', ' ', 'g')))
+                      WHEN 'mensual' THEN 1 WHEN 'anual' THEN 12
+                      ELSE substring(lower(btrim(t.periodicidad)) from '^(\d+)\s*mes(?:es)?$')::numeric END
+                  END) AS c_meses
+    FROM public.mant_tareas t
+    JOIN public.mant_equipos e ON e.barco_id = t.barco_id AND e.id = t.equipo_id
+   WHERE t.activa AND e.activo
+),
+tareas_lados AS (
+  SELECT t.*,
+    CASE WHEN t.unidad IN ('hrs', 'ambos') AND t.proxima_hrs IS NOT NULL AND t.hrs_totales IS NOT NULL THEN
+      CASE WHEN t.proxima_hrs - t.hrs_totales <= 0 THEN 0
+           WHEN t.proxima_hrs - t.hrs_totales <= CASE WHEN t.c_hrs > 0 THEN greatest(t.c_hrs * 0.10, 30) ELSE 100 END THEN 1
+           ELSE 2 END
+    END AS est_h,
+    CASE WHEN t.unidad IN ('fecha', 'ambos') AND t.proxima_fecha IS NOT NULL THEN
+      CASE WHEN t.proxima_fecha - (SELECT fecha FROM hoy) <= 0 THEN 0
+           WHEN t.proxima_fecha - (SELECT fecha FROM hoy) <= CASE WHEN t.c_meses > 0 THEN greatest(t.c_meses * 30 * 0.10, 7) ELSE 30 END THEN 1
+           ELSE 2 END
+    END AS est_f
+  FROM tareas t
+),
+tareas_estado AS (
+  SELECT t.*, least(t.est_h, t.est_f) AS est,   -- least ignora NULL: si un lado falta, manda el otro
+         t.postergada_hasta IS NOT NULL AND t.postergada_hasta >= (SELECT fecha FROM hoy) AS post
+    FROM tareas_lados t
+),
+
+certs AS (
+  SELECT c.*,
+         CASE WHEN c.fecha_vencimiento < (SELECT fecha FROM hoy) THEN 0
+              WHEN c.fecha_vencimiento - (SELECT fecha FROM hoy) <= coalesce(c.dias_aviso, 0) THEN 1
+              ELSE 2 END AS est,
+         c.postergada_hasta IS NOT NULL AND c.postergada_hasta >= (SELECT fecha FROM hoy) AS post,
+         tr.nombre AS trip_nombre
+    FROM public.mant_certificados c
+    LEFT JOIN public.mant_tripulantes tr ON tr.id = c.tripulante_id
+   WHERE c.activo AND c.fecha_vencimiento IS NOT NULL
+     AND (c.tripulante_id IS NULL OR tr.activo)
+),
+
+defs AS (
+  SELECT d.*, e.departamento AS depto, e.nombre AS equipo_nombre,
+         CASE WHEN d.fecha_limite < (SELECT fecha FROM hoy) THEN 0
+              WHEN d.fecha_limite - (SELECT fecha FROM hoy) <= 30 THEN 1
+              ELSE 2 END AS est
+    FROM public.mant_deficiencias d
+    LEFT JOIN public.mant_equipos e ON e.barco_id = d.barco_id AND e.id = d.equipo_id
+   WHERE d.estado = 'abierta'
+),
+
+items AS (
+  SELECT t.barco_id, t.depto AS departamento, 'tarea'::text AS tipo, t.id::bigint AS item_id,
+         t.est, t.post, t.postergada_hasta,
+         (t.est = 0 AND NOT t.post AND t.prioridad = 'ALTA') AS critico,
+         'tarea:' || t.id || ':' || coalesce(t.proxima_fecha::text, '-') || ':' || coalesce(t.proxima_hrs::text, '-') AS clave,
+         t.tarea AS titulo, t.equipo_nombre AS detalle, t.prioridad,
+         t.proxima_fecha AS vence_fecha,
+         CASE WHEN t.proxima_fecha IS NOT NULL AND t.unidad IN ('fecha', 'ambos') THEN t.proxima_fecha - (SELECT fecha FROM hoy) END AS dias,
+         CASE WHEN t.unidad IN ('hrs', 'ambos') AND t.proxima_hrs IS NOT NULL AND t.hrs_totales IS NOT NULL
+              THEN (t.proxima_hrs - t.hrs_totales)::numeric END AS hrs
+    FROM tareas_estado t
+   WHERE t.est < 2 OR t.post
+  UNION ALL
+  SELECT c.barco_id, c.departamento, 'certificado', c.id::bigint,
+         c.est, c.post, c.postergada_hasta,
+         (c.est = 0 AND NOT c.post),
+         'cert:' || c.id || ':' || c.fecha_vencimiento,
+         c.nombre, coalesce(c.trip_nombre, c.categoria), NULL,
+         c.fecha_vencimiento, c.fecha_vencimiento - (SELECT fecha FROM hoy), NULL
+    FROM certs c
+   WHERE c.est < 2 OR c.post
+  UNION ALL
+  SELECT d.barco_id, d.depto, 'deficiencia', d.id::bigint,
+         d.est, false, NULL,
+         (d.est = 0 AND d.critica),
+         'def:' || d.id || ':' || d.fecha_limite,
+         d.anio || '-' || lpad(d.numero::text, 3, '0') || ' ' || d.descripcion, d.equipo_nombre,
+         CASE WHEN d.critica THEN 'CRÍTICA' END,
+         d.fecha_limite, d.fecha_limite - (SELECT fecha FROM hoy), NULL
+    FROM defs d
+   WHERE d.est < 2
+)
+SELECT b.empresa_id, i.barco_id, b.nombre, i.departamento,
+       i.tipo, i.item_id,
+       CASE i.est WHEN 0 THEN 'VENCIDO' WHEN 1 THEN 'PROXIMO' ELSE 'OK' END,
+       i.post, i.postergada_hasta, i.critico, i.clave,
+       i.titulo, i.detalle, i.prioridad, i.vence_fecha, i.dias, i.hrs
+  FROM items i
+  JOIN public.mant_buque b ON b.id = i.barco_id
+ ORDER BY b.empresa_id, i.barco_id, i.departamento, i.est, i.vence_fecha NULLS LAST;
+$$;
+
+REVOKE ALL ON FUNCTION public.mant_avisos_items() FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.mant_avisos_items() TO service_role;
+
+-- ----- El reloj (migraciones avisos_3_reloj y avisos_4_pg_net_esquema) -----
+-- pg_net va en el esquema extensions (sus funciones quedan en net).
+-- pg_cron llama cada hora de 8 a 20 de Uruguay (11 a 23 UTC; Uruguay no tiene horario de verano) a la
+-- Edge Function mant-avisos, con una clave interna en el encabezado x-avisos-clave.
+-- La clave se genera acá adentro y vive solo en Vault (nombre mant_avisos_clave): no está en ningún archivo.
+-- La función la comprueba con mant_avisos_clave_ok(), que solo puede llamar service_role.
+
+create extension if not exists pg_cron;
+create extension if not exists pg_net with schema extensions;
+
+select vault.create_secret(encode(extensions.gen_random_bytes(32), 'hex'), 'mant_avisos_clave',
+                           'Clave del reloj para la Edge Function mant-avisos');
+
+create or replace function public.mant_avisos_clave_ok(p_clave text)
+returns boolean
+language sql stable security definer
+set search_path = ''
+as $$
+  select coalesce(p_clave, '') <> '' and exists (
+    select 1 from vault.decrypted_secrets where name = 'mant_avisos_clave' and decrypted_secret = p_clave);
+$$;
+revoke all on function public.mant_avisos_clave_ok(text) from public, anon, authenticated;
+grant execute on function public.mant_avisos_clave_ok(text) to service_role;
+
+-- Lo que corre el reloj: lee la clave de Vault y llama a la función (pg_net, en segundo plano)
+create or replace function mant_priv.avisos_disparar()
+returns bigint
+language plpgsql security definer
+set search_path = ''
+as $$
+declare v_clave text;
+begin
+  select decrypted_secret into v_clave from vault.decrypted_secrets where name = 'mant_avisos_clave';
+  if v_clave is null then raise exception 'Falta la clave mant_avisos_clave en Vault'; end if;
+  return net.http_post(
+    url := 'https://ncughlkgdgigwkggnxri.supabase.co/functions/v1/mant-avisos',
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-avisos-clave', v_clave),
+    body := '{}'::jsonb,
+    timeout_milliseconds := 60000);
+end $$;
+revoke all on function mant_priv.avisos_disparar() from public, anon, authenticated;
+
+select cron.schedule('mant-avisos', '0 11-23 * * *', 'select mant_priv.avisos_disparar()');

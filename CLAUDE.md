@@ -45,7 +45,7 @@ The top bar has these sections, each with its sub-tabs underneath:
 | ⚓ Barco | Mi Barco, Equipos, Certificados |
 | 📦 Pañol | Stock, Herramientas |
 | ⛽ Consumos | Combustible, Sondas, Rellenos (everyone with the ship sees it; Máquinas and whole-ship roles edit it, see "Combustible", "Sondas" and "Rellenos de aceite"). Internal section key: `combustible` |
-| ⚙️ Admin | Barcos, Usuarios (only `admin_empresa`) |
+| ⚙️ Admin | Barcos, Usuarios, Avisos (only `admin_empresa`) |
 
 - **Restricted sections:** `puedeVerSeccion()` says who may open a section. `cambiarTab()` and `renderEncabezado()` send everyone else back to the dashboard, and the buttons are hidden with `.solo-admin` / `.solo-combustible`.
 
@@ -388,6 +388,57 @@ Section `============ FOTOS ============`. It's reusable: it holds the ship phot
   - `agregarFotosDef()` uploads the file, then inserts the row; if the row fails, it deletes the file.
   - **Deleting:** `borrarFotoDef()` deletes the row. The trigger `mant_priv.deficiencia_foto_anotar_borrado` writes the path to `mant_fotos_por_borrar`, also when a deficiency is deleted (cascade). `limpiarFotosPorBorrar()` (right after, and on every `cargarTodo()` for operador+) deletes those files through the Storage API and removes the entry; RLS only allows removing it once the file is gone (`mant_priv.foto_existe`), so a failure is retried next time.
 
+### Email alerts (avisos por mail)
+
+Since 2026-12-30. Each ship's jefes get by email what's overdue and upcoming in their department; the admin gets a fleet summary. Pieces:
+
+- **Edge Function `mant-avisos`** (source in `supabase/functions/mant-avisos/`, deployed with `verify_jwt = false`): `index.ts` checks the caller, reads the data and sends through Resend; `armar.ts` builds the mails and touches nothing (it runs under Node too, to preview mails without sending).
+- **The list:** `public.mant_avisos_items()` (`security definer`, only `service_role` may execute it) copies the app's rules into SQL: the task semáforo (`calcularEstado`), `estadoCert`, `defVencida`, postponement, the department of each item, retired equipment's tasks paused, inactive crew members' documents left out, certificates without a date left out. **If a status rule changes in the app, change it there too.** Deficiencies count as upcoming when their deadline is within 30 days.
+- **Who gets what:**
+  - A jefe gets their ship and department (a whole-ship jefe gets both departments), one mail per ship.
+  - The admin gets one line per ship·department (overdue, upcoming, postponed) and a "⚠️ No le llega a nadie" section when something pending has nobody to receive it: no department, no jefe, or jefes with alerts off.
+  - Operador and lectura get nothing.
+  - Recipients come from `mant_accesos` + `mant_perfiles`, so adding or removing a user changes them by itself.
+  - Postponed items are left out of the lists and appear as one "⏸ N postergadas" line.
+- **When:**
+  - The weekly summary goes out on Monday at 8:00 Uruguay time, once per day and mode.
+  - The critical alert goes out the same day, **once per person and item**: an overdue ship certificate or crew document, a critical deficiency, or a task with priority `ALTA` (not tasks of critical equipment).
+  - Several criticals together go in one mail.
+  - "Once" is kept in `mant_avisos_enviados` (one row per item, unique `(user_id, clave, en_prueba)`). The `clave` carries the due date or hours, so a renewed item that expires again alerts again.
+  - With nothing to say, nothing is sent.
+- **The clock:**
+  - pg_cron job `mant-avisos`, `0 11-23 * * *` (8 to 20 in Uruguay, which has no daylight saving), runs `mant_priv.avisos_disparar()`.
+  - That function reads the key `mant_avisos_clave` from Vault and calls the function with `net.http_post` and the header `x-avisos-clave`. The function checks it with `mant_avisos_clave_ok()` (only `service_role`).
+  - The key exists only in Vault, never in a file.
+  - pg_net is in the `extensions` schema. Answers are in `net._http_response` and runs in `cron.job_run_details`.
+- **Who can trigger it:** only the clock (with the key) or an `admin_empresa` session ("Probar ahora"). Anything else gets 401/403 "No autorizado".
+- **Tables** (RLS: only the company's admin, through `mant_priv.empresas_admin()`; jefes see nothing):
+  - `mant_avisos_config` holds one row per company: `modo_prueba`, `mail_prueba`.
+  - `mant_avisos_usuarios` holds `recibe` per user; no row means they receive.
+  - `mant_avisos_enviados` is the log, written only by the function.
+- **Admin → 📧 Avisos** (`renderAvisos()`, section `AVISOS POR MAIL` in `index.html`, loaded by `cargarAvisosEmpresa()` from `cargarUsuariosEmpresa()`):
+  - **Test mode:** the banner shows its state. Turning it off asks for confirmation and warns about the Resend domain; turning it back on doesn't ask.
+  - **"Mail de prueba"** shows the stored address and has "✏️ Cambiar" (`cambiarMailPrueba()`).
+  - **"📧 Probar ahora"** (`probarAvisos()`) calls the function with the session. It always runs in test mode, only for the admin's company, and sends the summaries even if it isn't Monday. It then shows how many mails went out, or the error.
+  - **Per user:** a switch (`cambiarRecibeAvisos()`, an upsert).
+  - **"Últimos envíos":** the latest mails.
+- **Test mode (on):**
+  - Every mail goes to `mail_prueba`, which must be the address of the Resend account (`dgayoso@comisionriodelaplata.org`). The subject starts with "[PRUEBA]" and a yellow banner says who it would be for.
+  - Test-mode criticals are logged apart (`en_prueba = true`), so when test mode is turned off the jefes do get them, once.
+- **Secrets** (Supabase → Edge Functions → Secrets):
+  - `RESEND_API_KEY` is required.
+  - `AVISOS_REMITENTE` is optional (default `Mantenimiento <onboarding@resend.dev>`).
+  - Never put them in a file.
+- **The day the domain is bought:**
+  1. In Resend: Domains → Add domain, add the DNS records it gives at the domain provider, and wait until it shows "Verified".
+  2. In Supabase → Edge Functions → Secrets, add `AVISOS_REMITENTE` = `Mantenimiento <avisos@the-domain>`. The function picks it up on its next run; no redeploy is needed.
+  3. Check that every jefe has the right email in Admin → Usuarios.
+  4. Use "Probar ahora" once (still test mode) and check the mail arrives from the new sender.
+  5. In Admin → Avisos, "Apagar modo prueba…". From then on the jefes get the mails, and the criticals already sent in test mode reach them once.
+  6. Watch "Últimos envíos" and `net._http_response` during the first Monday.
+  - Without a verified domain, Resend only delivers to the account's own address, so turning test mode off before that makes the jefes' mails fail (they show up as errors).
+- **Resend free plan:** 2 mails per second (the function waits 600 ms between mails), 100 per day, 3.000 per month.
+
 ### Dates
 
 Older code computes "today" with `new Date().toISOString().split('T')[0]`, which is UTC and rolls over to tomorrow after 21:00 in Uruguay (UTC-3). New code uses `hoyLocalISO()` and `sumarDias()` (defined in the Deficiencias section); prefer those for new date logic.
@@ -424,6 +475,7 @@ Supabase email/password auth (`sb.auth`). `chequearSesion()` runs on load; `onAu
 - `mant_fotos_por_borrar` — `ruta` of photo files whose row was deleted, waiting for the app to delete them from Storage (see "Photos").
 - `mant_deficiencias_reaperturas` — `deficiencia_id` → `mant_deficiencias(barco_id, id)` on delete cascade, `reabierta_en/por` (trigger), `fecha_cierre_anterior`, `accion_anterior`, `cerrada_por_anterior`. The app writes it only through `mant_deficiencias_reabrir()` (RLS lets jefe/admin insert; no update or delete).
 - `mant_grupos_repuestos` — `nombre` (unique per ship, case- and space-insensitive), `minimo` (nullable = no alert), `creado_en`; `mant_repuestos.grupo_id` → `mant_grupos_repuestos(barco_id, id)` on delete set null (see "Equivalent spare parts").
+- `mant_avisos_config`, `mant_avisos_usuarios`, `mant_avisos_enviados` — email alerts, per company (`empresa_id`, no `barco_id`); see "Email alerts".
 - `mant_cargas_aceite` — `fecha`, `tanque_id` → `mant_tanques(barco_id, id)` (oil tanks only), `litros` (> 0), `origen` (`'Proveedor'|'Tambor/bidón'`), `observaciones`, `creado_en/por`, `actualizado_en/por`.
 
 Every `mant_*` table has RLS enabled, with policies by company, ship and role (see below). New `mant_*` tables need `barco_id` and the same kind of policies. Apply schema changes as migrations (`apply_migration`), then run the security advisors. Known pre-existing advisor warning: Auth's leaked password protection is disabled.
